@@ -310,3 +310,4 @@ This project is licensed under the MIT License.
 - [No-code YouTube Shorts Generator](https://www.vadoo.tv/clip-youtube-video)
 - [ai-creator-academy](https://github.com/Anil-matcha/ai-creator-academy) — free curriculum teaching creators how to monetize AI-generated shorts and video content
 # ai-shorts
+# ai-shorts
