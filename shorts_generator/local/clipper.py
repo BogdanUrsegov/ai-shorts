@@ -393,9 +393,9 @@ def _make_ass(
                 else start - clip_start + elapsed + phrase_duration
             )
 
-            # Tiny overlap prevents visible gaps between adjacent phrases.
-            local_start = max(0.0, phrase_start - 0.02)
-            local_end = min(clip_end - clip_start, phrase_end + 0.04)
+            # No overlap: each phrase appears only after the previous one disappears.
+            local_start = phrase_start
+            local_end = phrase_end
 
             lines = _split_subtitle_lines(phrase)
             subtitle_text = r"\N".join(
