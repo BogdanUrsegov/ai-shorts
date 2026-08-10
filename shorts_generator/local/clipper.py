@@ -15,6 +15,7 @@ No additional LLM requests are required.
 from __future__ import annotations
 
 import os
+import unicodedata
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -194,115 +195,85 @@ def _split_subtitle_lines(
     words: List[str],
     max_chars: int = SUBTITLE_MAX_LINE_CHARS,
 ) -> List[str]:
-    """Split a short subtitle phrase into one or two safe visual lines."""
+    """Return one already-sized subtitle line."""
     if not words:
         return []
 
-    lines: List[str] = []
-    current: List[str] = []
-    current_len = 0
+    return [" ".join(words)]
 
-    for word in words:
-        additional = len(word) if not current else len(word) + 1
 
-        if current and current_len + additional > max_chars:
-            lines.append(" ".join(current))
-            current = [word]
-            current_len = len(word)
-        else:
-            current.append(word)
-            current_len += additional
+def _remove_punctuation(text: str) -> str:
+    """Remove punctuation from subtitle text only."""
+    return "".join(
+        char
+        for char in text
+        if not unicodedata.category(char).startswith("P")
+    )
 
-    if current:
-        lines.append(" ".join(current))
-
-    if len(lines) <= 2:
-        return lines
-
-    # Rebalance the phrase into two lines if possible.
-    best_split = len(words) // 2
-    best_score = float("inf")
-
-    for index in range(1, len(words)):
-        first = " ".join(words[:index])
-        second = " ".join(words[index:])
-
-        if len(first) <= max_chars and len(second) <= max_chars:
-            score = abs(len(first) - len(second))
-            if score < best_score:
-                best_split = index
-                best_score = score
-
-    return [
-        " ".join(words[:best_split]),
-        " ".join(words[best_split:]),
-    ]
 
 
 def _split_subtitle_phrases(
     text: str,
-    min_words: int = SUBTITLE_MIN_WORDS,
     max_words: int = SUBTITLE_MAX_WORDS,
+    min_words: int = SUBTITLE_MIN_WORDS,
+    max_chars: int = SUBTITLE_MAX_LINE_CHARS,
 ) -> List[List[str]]:
-    """Split transcript text into short 3–4 word subtitle phrases."""
-    text = " ".join(str(text).split()).strip()
-    if not text:
-        return []
-
+    """Split text into short single-line subtitle phrases."""
+    text = _remove_punctuation(text)
     words = text.split()
-    if len(words) <= max_words:
-        return [words]
+
+    if not words:
+        return []
 
     phrases: List[List[str]] = []
     index = 0
 
     while index < len(words):
         remaining = len(words) - index
+        take = min(max_words, remaining)
 
-        if remaining <= max_words:
-            if remaining < min_words and phrases:
-                previous = phrases.pop()
-                combined = previous + words[index:]
-
-                if len(combined) <= max_words:
-                    phrases.append(combined)
-                else:
-                    split_at = len(combined) // 2
-                    phrases.append(combined[:split_at])
-                    phrases.append(combined[split_at:])
+        # Never create a phrase that is too wide for the screen.
+        while take > 1:
+            candidate = words[index:index + take]
+            if len(" ".join(candidate)) <= max_chars:
                 break
+            take -= 1
 
-            phrases.append(words[index:])
-            break
+        # Prefer 3 words when they fit.
+        if take < min_words and remaining >= min_words:
+            candidate = words[index:index + min_words]
+            if len(" ".join(candidate)) <= max_chars:
+                take = min_words
 
-        take = max_words
+        phrase = words[index:index + take]
 
-        # Prefer a natural punctuation boundary within the 4–5 word window.
-        search_start = index + min_words - 1
-        search_end = min(index + max_words, len(words))
+        if not phrase:
+            phrase = [words[index]]
+            take = 1
 
-        punctuation_index = None
-        for candidate in range(search_start, search_end):
-            if words[candidate][-1:] in ".!?;:,":
-                punctuation_index = candidate
-                break
-
-        if punctuation_index is not None:
-            take = punctuation_index - index + 1
-
-        phrases.append(words[index:index + take])
+        phrases.append(phrase)
         index += take
 
-    # Avoid a final 1–3 word subtitle when possible.
-    if len(phrases) >= 2 and len(phrases[-1]) < min_words:
-        tail = phrases[-1]
+    # Avoid a single-word tail when possible.
+    if len(phrases) >= 2 and len(phrases[-1]) == 1:
         previous = phrases[-2]
 
-        while len(tail) < min_words and len(previous) > min_words:
-            tail.insert(0, previous.pop())
+        if len(previous) > min_words:
+            moved = previous.pop()
+            phrases[-1].insert(0, moved)
 
     return phrases
 
+
+def _split_subtitle_lines(
+    words: List[str],
+    max_chars: int = SUBTITLE_MAX_LINE_CHARS,
+) -> List[str]:
+    """Return one already-sized subtitle line."""
+    if not words:
+        return []
+
+    return [" ".join(words)]
 
 def _make_ass(
     transcript: Dict,

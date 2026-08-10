@@ -4,6 +4,7 @@ Reads a local media file and returns the same shape the highlight generator
 expects: {duration, segments[start, end, text]}.
 """
 import os
+import json
 import re
 from pathlib import Path
 from typing import Dict, Optional
@@ -16,6 +17,14 @@ def _transcript_cache_path(media_path: str) -> Path:
     cache_dir = Path(LOCAL_OUTPUT_DIR)
     cache_dir.mkdir(parents=True, exist_ok=True)
     return cache_dir / (Path(media_path).stem + ".srt")
+
+
+def _word_cache_path(media_path: str) -> Path:
+    """Return the word-level timestamp cache path."""
+    cache_dir = Path(LOCAL_OUTPUT_DIR)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir / (Path(media_path).stem + ".words.json")
+
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -109,12 +118,35 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
                 print(f"[transcribe/local] cache is empty/invalid, deleting: {cache_path}", flush=True)
                 cache_path.unlink(missing_ok=True)
             else:
-                print(
-                    f"[transcribe/local] {len(cached['segments'])} cached segments, "
-                    f"{cached['duration']:.0f}s of audio",
-                    flush=True,
-                )
-                return cached
+                word_cache = _word_cache_path(media_path)
+
+                if word_cache.exists():
+                    try:
+                        word_data = json.loads(
+                            word_cache.read_text(encoding="utf-8")
+                        )
+                        cached["words"] = word_data.get("words", [])
+                        print(
+                            f"[transcribe/local] {len(cached['segments'])} cached segments, "
+                            f"{cached['duration']:.0f}s of audio, "
+                            f"{len(cached['words'])} word timestamps",
+                            flush=True,
+                        )
+                        return cached
+                    except (OSError, ValueError, TypeError):
+                        print(
+                            "[transcribe/local] word cache invalid, re-transcribing",
+                            flush=True,
+                        )
+                        cache_path.unlink(missing_ok=True)
+                        word_cache.unlink(missing_ok=True)
+                else:
+                    print(
+                        "[transcribe/local] word timestamps not cached, re-transcribing",
+                        flush=True,
+                    )
+                    cache_path.unlink(missing_ok=True)
+
 
     try:
         from faster_whisper import WhisperModel  # type: ignore
@@ -137,6 +169,7 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
         "language": language,
         "beam_size": 5,
         "condition_on_previous_text": False,
+        "word_timestamps": True,
     }
     if LOCAL_WHISPER_VAD_FILTER:
         transcribe_kwargs["vad_filter"] = True
@@ -147,16 +180,62 @@ def transcribe_local(media_path: str, language: Optional[str] = None) -> Dict:
     segments_iter, info = model.transcribe(**transcribe_kwargs)
 
     segments = []
+    words = []
+
     for s in segments_iter:
+        segment_words = []
+
+        for word in (getattr(s, "words", None) or []):
+            word_text = (getattr(word, "word", "") or "").strip()
+            if not word_text:
+                continue
+
+            word_start = float(getattr(word, "start", s.start))
+            word_end = float(getattr(word, "end", s.end))
+
+            item = {
+                "start": word_start,
+                "end": word_end,
+                "word": word_text,
+            }
+
+            segment_words.append(item)
+            words.append(item)
+
         segments.append({
             "start": float(s.start),
             "end": float(s.end),
             "text": (s.text or "").strip(),
+            "words": segment_words,
         })
 
-    duration = float(getattr(info, "duration", 0.0)) or (segments[-1]["end"] if segments else 0.0)
+    duration = float(getattr(info, "duration", 0.0)) or (
+        segments[-1]["end"] if segments else 0.0
+    )
     print(f"[transcribe/local] {len(segments)} segments, {duration:.0f}s of audio", flush=True)
-    transcript = {"duration": duration, "segments": segments}
+    transcript = {
+        "duration": duration,
+        "segments": segments,
+        "words": words,
+    }
+
     cache_path = _write_srt_cache(media_path, transcript)
+
+    word_cache = _word_cache_path(media_path)
+    word_cache.write_text(
+        json.dumps(
+            {"words": words},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
     print(f"[transcribe/local] wrote cache: {cache_path}", flush=True)
+    print(
+        f"[transcribe/local] wrote word timestamps: "
+        f"{word_cache} ({len(words)} words)",
+        flush=True,
+    )
+
     return transcript

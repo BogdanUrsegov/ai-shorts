@@ -248,6 +248,237 @@ def call_highlight_api(
     )
 
 
+
+SEMANTIC_REVIEW_PROMPT = """You are a professional short-form video editor reviewing a candidate clip.
+
+Your ONLY job is to determine whether the candidate starts and ends at natural semantic boundaries.
+
+A good clip:
+- starts with enough context to understand what is being discussed;
+- does not begin in the middle of a sentence or thought;
+- contains a complete idea, story beat, answer, joke, revelation, argument, or emotional moment;
+- does not end while the speaker is clearly continuing the same thought;
+- does not require the previous or following part of the video to make sense;
+- has no unnecessary dead air at the beginning or end.
+
+IMPORTANT:
+The candidate boundaries are only suggestions.
+You may move START earlier and END later when the surrounding transcript shows that the thought continues.
+Prefer extending the clip over cutting a thought short.
+Do not extend it just because another unrelated sentence follows.
+
+The final clip should normally be 30-120 seconds.
+Never make it shorter than 20 seconds.
+Never make it longer than 180 seconds.
+
+Return ONLY valid JSON:
+
+{
+  "keep": true,
+  "start_time": 0.0,
+  "end_time": 60.0,
+  "completeness_score": 0,
+  "reason": "short explanation"
+}
+
+completeness_score:
+0-39 = incomplete / unusable
+40-69 = weak
+70-84 = acceptable
+85-100 = complete and self-contained
+"""
+
+
+def _transcript_context(
+    transcript: Dict,
+    start: float,
+    end: float,
+    padding: float = 20.0,
+) -> str:
+    """Return transcript surrounding a candidate with extra context."""
+    segments = transcript.get("segments", [])
+    context_start = max(0.0, start - padding)
+    context_end = min(
+        float(transcript.get("duration", end)),
+        end + padding,
+    )
+
+    lines = []
+    for segment in segments:
+        seg_start = float(segment.get("start", 0))
+        seg_end = float(segment.get("end", 0))
+
+        if seg_end >= context_start and seg_start <= context_end:
+            lines.append(
+                f"[{seg_start:.1f}s - {seg_end:.1f}s] "
+                f"{str(segment.get('text', '')).strip()}"
+            )
+
+    return "\n".join(lines)
+
+
+def _snap_to_segment_boundary(
+    transcript: Dict,
+    timestamp: float,
+    direction: str,
+) -> float:
+    """Snap an AI-selected boundary to a nearby Whisper segment boundary."""
+    segments = transcript.get("segments", [])
+    if not segments:
+        return timestamp
+
+    candidates = []
+
+    for segment in segments:
+        start = float(segment.get("start", 0))
+        end = float(segment.get("end", 0))
+
+        if direction == "start":
+            candidates.append(start)
+        else:
+            candidates.append(end)
+
+    # Keep the AI decision unless there is a nearby Whisper boundary.
+    nearest = min(candidates, key=lambda value: abs(value - timestamp))
+
+    if abs(nearest - timestamp) <= 3.0:
+        return nearest
+
+    return timestamp
+
+
+def review_highlight_boundaries(
+    highlights: List[Dict],
+    transcript: Dict,
+    llm_fn: LLMFn,
+) -> List[Dict]:
+    """Review and repair semantic boundaries of AI-selected highlights."""
+    if not highlights:
+        return []
+
+    duration = float(transcript.get("duration", 0) or 0)
+    reviewed: List[Dict] = []
+
+    for index, highlight in enumerate(highlights, 1):
+        original_start = float(highlight["start_time"])
+        original_end = float(highlight["end_time"])
+
+        context = _transcript_context(
+            transcript,
+            original_start,
+            original_end,
+            padding=20.0,
+        )
+
+        prompt = (
+            SEMANTIC_REVIEW_PROMPT
+            + "\n\n"
+            + f"Candidate start: {original_start:.2f}s\n"
+            + f"Candidate end: {original_end:.2f}s\n"
+            + f"Candidate duration: {original_end - original_start:.2f}s\n\n"
+            + "Transcript around candidate:\n"
+            + context
+        )
+
+        try:
+            raw = llm_fn(prompt)
+            result = _parse_json_loose(raw)
+
+            keep = bool(result.get("keep", True))
+            completeness = _coerce_int(
+                result.get("completeness_score"),
+                default=0,
+            )
+
+            new_start = _coerce_float(
+                result.get("start_time"),
+                default=original_start,
+            )
+            new_end = _coerce_float(
+                result.get("end_time"),
+                default=original_end,
+            )
+
+            # AI is allowed to adjust boundaries, but only reasonably.
+            new_start = max(original_start - 20.0, new_start)
+            new_end = min(original_end + 20.0, new_end)
+
+            new_start = max(0.0, new_start)
+            new_end = min(duration, new_end) if duration > 0 else new_end
+
+            # Never accept invalid timing.
+            if new_end <= new_start:
+                keep = False
+
+            clip_duration = new_end - new_start
+
+            if clip_duration < 20.0 or clip_duration > 180.0:
+                keep = False
+
+            # Hard requirement: incomplete clips are rejected.
+            if completeness < 70:
+                keep = False
+
+            if keep:
+                # Align the final boundaries with Whisper segment boundaries
+                # when the model's choice is close to one.
+                new_start = _snap_to_segment_boundary(
+                    transcript,
+                    new_start,
+                    "start",
+                )
+                new_end = _snap_to_segment_boundary(
+                    transcript,
+                    new_end,
+                    "end",
+                )
+
+                highlight["start_time"] = new_start
+                highlight["end_time"] = new_end
+                highlight["completeness_score"] = completeness
+
+                # Completion is now part of the final ranking.
+                original_score = int(highlight.get("score", 0))
+                highlight["score"] = round(
+                    original_score * 0.65
+                    + completeness * 0.35
+                )
+
+                highlight["semantic_review"] = str(
+                    result.get("reason") or ""
+                ).strip()
+
+                reviewed.append(highlight)
+
+                print(
+                    f"[highlights] review {index}: "
+                    f"KEEP {new_start:.1f}-{new_end:.1f}s "
+                    f"complete={completeness}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[highlights] review {index}: "
+                    f"REJECT complete={completeness}",
+                    flush=True,
+                )
+
+        except Exception as exc:
+            # Do not silently keep a potentially broken clip.
+            print(
+                f"[highlights] semantic review failed for candidate "
+                f"{index}: {exc}",
+                flush=True,
+            )
+
+            # If review fails, retain the candidate rather than destroying
+            # the whole generation pipeline.
+            highlight["completeness_score"] = 70
+            reviewed.append(highlight)
+
+    return reviewed
+
+
 def dedupe_highlights(highlights: List[Dict]) -> List[Dict]:
     """Drop a highlight if it overlaps >50% with a higher-scoring one already kept."""
     highlights = sorted(highlights, key=lambda x: int(x.get("score", 0)), reverse=True)
@@ -302,5 +533,29 @@ def get_highlights(
         text = build_transcript_text(transcript)
         result = call_highlight_api(text, content_info, duration, num_clips=num_clips, llm_fn=llm_fn)
         highlights = dedupe_highlights(result.get("highlights", []))
+
+    print(
+        f"[highlights] semantic boundary review: "
+        f"{len(highlights)} candidates",
+        flush=True,
+    )
+
+    highlights = review_highlight_boundaries(
+        highlights,
+        transcript,
+        llm_fn,
+    )
+
+    highlights = dedupe_highlights(highlights)
+
+    highlights.sort(
+        key=lambda h: int(h.get("score", 0)),
+        reverse=True,
+    )
+
+    print(
+        f"[highlights] {len(highlights)} candidates after semantic review",
+        flush=True,
+    )
 
     return {"highlights": highlights}
