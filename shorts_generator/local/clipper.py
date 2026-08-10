@@ -40,6 +40,7 @@ SUBTITLE_MARGIN_LR = 100
 SUBTITLE_MARGIN_BOTTOM = 175
 SUBTITLE_OUTLINE = 6
 SUBTITLE_SHADOW = 3
+SUBTITLE_FADE_MS = 80
 
 FACE_DETECTION_FPS = 6.0
 FACE_LOST_CENTER_AFTER_SECONDS = 2.5
@@ -379,35 +380,45 @@ def _make_ass(
         # Whisper segments do not necessarily have word-level timestamps.
         # Distribute the segment duration proportionally by word count so the
         # short phrases appear sequentially instead of all at once.
+        #
+        # IMPORTANT: subtitle slots are strictly adjacent. The next phrase
+        # starts exactly when the previous phrase ends, so the fade-out of the
+        # old phrase finishes before the next one appears. There is deliberately
+        # no overlap between subtitle events.
         total_words = sum(len(phrase) for phrase in phrases)
         duration = max(0.01, end - start)
         elapsed = 0.0
 
-        for phrase_index, phrase in enumerate(phrases):
+        for phrase in phrases:
             phrase_duration = duration * len(phrase) / total_words
 
-            phrase_start = start - clip_start + elapsed
-            phrase_end = (
-                end - clip_start
-                if phrase_index == len(phrases) - 1
-                else start - clip_start + elapsed + phrase_duration
+            local_start = max(0.0, start - clip_start + elapsed)
+            local_end = min(
+                clip_end - clip_start,
+                start - clip_start + elapsed + phrase_duration,
             )
-
-            # No overlap: each phrase appears only after the previous one disappears.
-            local_start = phrase_start
-            local_end = phrase_end
 
             lines = _split_subtitle_lines(phrase)
             subtitle_text = r"\N".join(
                 _ass_escape(line) for line in lines[:2]
             )
 
+            # ASS override tags MUST be inside { }. Otherwise libass renders
+            # the tag itself as visible text. Keep the tag outside the escaped
+            # subtitle text so _ass_escape() cannot turn the backslash into\
+            # literal text.
+            fade_ms = min(
+                SUBTITLE_FADE_MS,
+                max(0, int((local_end - local_start) * 500)),
+            )
+            ass_tag = f"{{\\fad({fade_ms},{fade_ms})}}"
+
             ass_lines.append(
                 "Dialogue: 0,"
                 f"{_format_ass_time(local_start)},"
                 f"{_format_ass_time(local_end)},"
                 "Default,,0,0,0,,"
-                f"\\fad(80,80){subtitle_text}"
+                f"{ass_tag}{subtitle_text}"
             )
 
             elapsed += phrase_duration

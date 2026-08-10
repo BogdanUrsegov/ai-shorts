@@ -1,1 +1,5 @@
-(shorts_generator/local/clipper.py is a source file, and there are no build artifacts, dependencies, or temporary files in the changes)
+/output
+.env
+/venv
+/__pycache__
+/.claude
